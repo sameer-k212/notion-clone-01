@@ -21,6 +21,9 @@ import BlockItem from './BlockItem';
 import SlashMenu from './SlashMenu';
 import EmojiCoverPicker from './EmojiCoverPicker';
 
+const SAVE_DEBOUNCE_MS = 5200; // Wait for pause in typing
+const SAVE_MAX_WAIT_MS = 10000; // Force save during long continuous edits
+
 function SubpageNode({ node, depth, childrenMap, expandedIds, onToggle, onSelectPage }) {
   const kids = childrenMap.get(node.id) || [];
   const isExpanded = expandedIds.has(node.id);
@@ -85,19 +88,172 @@ export default function PageEditor({
   onPermanentDeletePage,
   notify,
 }) {
+  // Local draft state for instant UI typing without hitting MongoDB every keystroke
+  const [draftPage, setDraftPage] = useState(page);
+  const [saveStatus, setSaveStatus] = useState('saved'); // 'saved' | 'dirty' | 'saving'
   const [focusedBlockId, setFocusedBlockId] = useState(null);
-  const [slashState, setSlashState] = useState(null); // { blockId, query, position }
-  const [pickerState, setPickerState] = useState(null); // { mode, anchorRect }
+  const [slashState, setSlashState] = useState(null);
+  const [pickerState, setPickerState] = useState(null);
   const [fileDragOver, setFileDragOver] = useState(false);
-  const [inlineBar, setInlineBar] = useState(null); // { top, left }
+  const [inlineBar, setInlineBar] = useState(null);
   const [subpagesOpen, setSubpagesOpen] = useState(true);
   const [expandedSubIds, setExpandedSubIds] = useState(() => new Set());
+
   const dragDepthRef = useRef(0);
   const draggedBlockIdRef = useRef(null);
   const titleRef = useRef(null);
 
+  // Save scheduling refs
+  const draftRef = useRef(draftPage);
+  draftRef.current = draftPage;
+
+  const onChangePageRef = useRef(onChangePage);
+  onChangePageRef.current = onChangePage;
+
+  const lastSavedSnapshotRef = useRef(JSON.stringify(page?.blocks || []) + '::' + (page?.title || ''));
+  const pendingPatchRef = useRef(null);
+  const debounceTimerRef = useRef(null);
+  const maxWaitTimerRef = useRef(null);
+  const isSavingRef = useRef(false);
+  const pageIdRef = useRef(page?.id);
+
+  const flushSave = useCallback(
+    async ({ force = false } = {}) => {
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      if (maxWaitTimerRef.current) {
+        clearTimeout(maxWaitTimerRef.current);
+        maxWaitTimerRef.current = null;
+      }
+
+      const current = draftRef.current;
+      const patch = pendingPatchRef.current;
+      if (!current || (!patch && !force)) return;
+
+      const snapshot =
+        JSON.stringify(current.blocks || []) + '::' + (current.title || '');
+
+      if (!force && snapshot === lastSavedSnapshotRef.current && !patch) {
+        pendingPatchRef.current = null;
+        setSaveStatus('saved');
+        return;
+      }
+
+      if (isSavingRef.current) {
+        // Re-schedule once current write finishes
+        debounceTimerRef.current = setTimeout(() => flushSave({ force }), 300);
+        return;
+      }
+
+      isSavingRef.current = true;
+      setSaveStatus('saving');
+
+      const payload = patch
+        ? { ...patch }
+        : { title: current.title, blocks: current.blocks };
+
+      pendingPatchRef.current = null;
+
+      try {
+        await onChangePageRef.current?.(payload);
+        lastSavedSnapshotRef.current = snapshot;
+        setSaveStatus('saved');
+      } catch {
+        // Re-queue failed patch so it retries on next flush
+        pendingPatchRef.current = { ...payload, ...(pendingPatchRef.current || {}) };
+        setSaveStatus('dirty');
+      } finally {
+        isSavingRef.current = false;
+      }
+    },
+    []
+  );
+
+  const scheduleSave = useCallback(
+    (patch, { immediate = false } = {}) => {
+      pendingPatchRef.current = {
+        ...(pendingPatchRef.current || {}),
+        ...patch,
+      };
+      setSaveStatus('dirty');
+
+      if (immediate) {
+        flushSave({ force: true });
+        return;
+      }
+
+      if (debounceTimerRef.current) {
+        clearTimeout(debounceTimerRef.current);
+      }
+      debounceTimerRef.current = setTimeout(() => {
+        flushSave();
+      }, SAVE_DEBOUNCE_MS);
+
+      if (!maxWaitTimerRef.current) {
+        maxWaitTimerRef.current = setTimeout(() => {
+          flushSave();
+        }, SAVE_MAX_WAIT_MS);
+      }
+    },
+    [flushSave]
+  );
+
+  // Sync draft when switching pages (flush unsaved changes for previous page first)
+  useEffect(() => {
+    if (pageIdRef.current && pageIdRef.current !== page?.id) {
+      flushSave();
+    }
+    pageIdRef.current = page?.id;
+    setDraftPage(page);
+    pendingPatchRef.current = null;
+    lastSavedSnapshotRef.current =
+      JSON.stringify(page?.blocks || []) + '::' + (page?.title || '');
+    setSaveStatus('saved');
+  }, [page?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Merge non-conflicting server updates (e.g., cover/icon/archive) when not dirty
+  useEffect(() => {
+    if (!page) return;
+    setDraftPage((prev) => {
+      if (!prev || prev.id !== page.id) return page;
+      if (pendingPatchRef.current) return prev; // Keep local unsaved edits
+      return page;
+    });
+  }, [page]);
+
+  // Flush on unmount, tab hide, or browser unload
+  useEffect(() => {
+    const handleVisibilityOrUnload = () => {
+      if (document.visibilityState === 'hidden' || document.visibilityState === undefined) {
+        flushSave();
+      }
+    };
+    window.addEventListener('beforeunload', handleVisibilityOrUnload);
+    document.addEventListener('visibilitychange', handleVisibilityOrUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleVisibilityOrUnload);
+      document.removeEventListener('visibilitychange', handleVisibilityOrUnload);
+      flushSave();
+    };
+  }, [flushSave]);
+
+  const applyDraftChange = useCallback(
+    (patch, { immediate = false } = {}) => {
+      setDraftPage((prev) => {
+        const nextPatch = typeof patch === 'function' ? patch(prev) : patch;
+        const updated = { ...prev, ...nextPatch };
+        draftRef.current = updated;
+        scheduleSave(nextPatch, { immediate });
+        return updated;
+      });
+    },
+    [scheduleSave]
+  );
+
   const childrenMap = useMemo(() => buildPageTree(allPages), [allPages]);
-  const childPages = childrenMap.get(page.id) || [];
+  const childPages = childrenMap.get(draftPage?.id) || [];
 
   const toggleSubpageNode = useCallback((id) => {
     setExpandedSubIds((prev) => {
@@ -108,17 +264,15 @@ export default function PageEditor({
     });
   }, []);
 
-  const blocks = page.blocks || [];
+  const blocks = draftPage?.blocks || [];
 
-  // Auto-size title textarea
   useEffect(() => {
     const el = titleRef.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${el.scrollHeight}px`;
-  }, [page.title, page.id, page.fullWidth, page.font]);
+  }, [draftPage?.title, draftPage?.id, draftPage?.fullWidth, draftPage?.font]);
 
-  // Inline formatting floating toolbar on text selection
   useEffect(() => {
     const updateToolbar = () => {
       const sel = window.getSelection();
@@ -148,11 +302,17 @@ export default function PageEditor({
   }, []);
 
   const updateBlocks = useCallback(
-    (updater) => {
-      const nextBlocks = typeof updater === 'function' ? updater(page.blocks || []) : updater;
-      onChangePage({ blocks: nextBlocks });
+    (updater, { immediate = false } = {}) => {
+      applyDraftChange(
+        (prev) => {
+          const prevBlocks = prev?.blocks || [];
+          const nextBlocks = typeof updater === 'function' ? updater(prevBlocks) : updater;
+          return { blocks: nextBlocks };
+        },
+        { immediate }
+      );
     },
-    [page.blocks, onChangePage]
+    [applyDraftChange]
   );
 
   const updateBlock = useCallback(
@@ -165,11 +325,14 @@ export default function PageEditor({
   const insertBlockBelow = useCallback(
     (index, type = 'text', overrides = {}) => {
       const next = createBlock(type, overrides);
-      updateBlocks((prev) => {
-        const copy = [...prev];
-        copy.splice(index + 1, 0, next);
-        return copy;
-      });
+      updateBlocks(
+        (prev) => {
+          const copy = [...prev];
+          copy.splice(index + 1, 0, next);
+          return copy;
+        },
+        { immediate: ['divider', 'image', 'database', 'table', 'kanban'].includes(type) }
+      );
       if (!['divider', 'image', 'database'].includes(next.type)) {
         setFocusedBlockId(next.id);
       }
@@ -180,34 +343,40 @@ export default function PageEditor({
 
   const deleteBlock = useCallback(
     (index) => {
-      updateBlocks((prev) => {
-        if (prev.length <= 1) {
-          const reset = createBlock('text');
-          setFocusedBlockId(reset.id);
-          return [reset];
-        }
-        const copy = [...prev];
-        copy.splice(index, 1);
-        const focusTarget = copy[Math.max(0, index - 1)];
-        if (focusTarget && !['divider', 'image', 'database'].includes(focusTarget.type)) {
-          setFocusedBlockId(focusTarget.id);
-        }
-        return copy;
-      });
+      updateBlocks(
+        (prev) => {
+          if (prev.length <= 1) {
+            const reset = createBlock('text');
+            setFocusedBlockId(reset.id);
+            return [reset];
+          }
+          const copy = [...prev];
+          copy.splice(index, 1);
+          const focusTarget = copy[Math.max(0, index - 1)];
+          if (focusTarget && !['divider', 'image', 'database'].includes(focusTarget.type)) {
+            setFocusedBlockId(focusTarget.id);
+          }
+          return copy;
+        },
+        { immediate: true }
+      );
     },
     [updateBlocks]
   );
 
   const duplicateBlock = useCallback(
     (index) => {
-      updateBlocks((prev) => {
-        const source = prev[index];
-        if (!source) return prev;
-        const clone = { ...JSON.parse(JSON.stringify(source)), id: createBlock('text').id };
-        const copy = [...prev];
-        copy.splice(index + 1, 0, clone);
-        return copy;
-      });
+      updateBlocks(
+        (prev) => {
+          const source = prev[index];
+          if (!source) return prev;
+          const clone = { ...structuredClone(source), id: createBlock('text').id };
+          const copy = [...prev];
+          copy.splice(index + 1, 0, clone);
+          return copy;
+        },
+        { immediate: true }
+      );
     },
     [updateBlocks]
   );
@@ -215,29 +384,35 @@ export default function PageEditor({
   const moveBlock = useCallback(
     (index, delta) => {
       const target = index + delta;
-      updateBlocks((prev) => {
-        if (target < 0 || target >= prev.length) return prev;
-        const copy = [...prev];
-        const [item] = copy.splice(index, 1);
-        copy.splice(target, 0, item);
-        return copy;
-      });
+      updateBlocks(
+        (prev) => {
+          if (target < 0 || target >= prev.length) return prev;
+          const copy = [...prev];
+          const [item] = copy.splice(index, 1);
+          copy.splice(target, 0, item);
+          return copy;
+        },
+        { immediate: true }
+      );
     },
     [updateBlocks]
   );
 
   const dropOnBlock = useCallback(
     (draggedId, targetIndex, pos) => {
-      updateBlocks((prev) => {
-        const fromIdx = prev.findIndex((b) => b.id === draggedId);
-        if (fromIdx === -1) return prev;
-        const copy = [...prev];
-        const [moved] = copy.splice(fromIdx, 1);
-        let insertAt = pos === 'above' ? targetIndex : targetIndex + 1;
-        if (fromIdx < insertAt) insertAt -= 1;
-        copy.splice(Math.max(0, Math.min(copy.length, insertAt)), 0, moved);
-        return copy;
-      });
+      updateBlocks(
+        (prev) => {
+          const fromIdx = prev.findIndex((b) => b.id === draggedId);
+          if (fromIdx === -1) return prev;
+          const copy = [...prev];
+          const [moved] = copy.splice(fromIdx, 1);
+          let insertAt = pos === 'above' ? targetIndex : targetIndex + 1;
+          if (fromIdx < insertAt) insertAt -= 1;
+          copy.splice(Math.max(0, Math.min(copy.length, insertAt)), 0, moved);
+          return copy;
+        },
+        { immediate: true }
+      );
     },
     [updateBlocks]
   );
@@ -253,7 +428,8 @@ export default function PageEditor({
         return;
       }
       const placeholder = createBlock('image', { width: 80, align: 'center' });
-      const idx = afterIndex === null ? (page.blocks || []).length - 1 : afterIndex;
+      const idx = afterIndex === null ? (draftRef.current?.blocks || []).length - 1 : afterIndex;
+
       updateBlocks((prev) => {
         const copy = [...prev];
         copy.splice(Math.max(0, idx + 1), 0, placeholder);
@@ -263,22 +439,22 @@ export default function PageEditor({
       notify('Uploading image to MongoDB…');
       try {
         const uploaded = await uploadImageToMongo(file);
-        onChangePage((latestPage) => ({
-          blocks: (latestPage.blocks || []).map((b) =>
-            b.id === placeholder.id
-              ? { ...b, imageId: uploaded.id, imageUrl: uploaded.url }
-              : b
-          ),
-        }));
+        updateBlocks(
+          (prev) =>
+            prev.map((b) =>
+              b.id === placeholder.id
+                ? { ...b, imageId: uploaded.id, imageUrl: uploaded.url }
+                : b
+            ),
+          { immediate: true }
+        );
         notify('Image saved in MongoDB');
       } catch (err) {
         notify(err.message || 'Image upload failed.', 'error');
-        onChangePage((latestPage) => ({
-          blocks: (latestPage.blocks || []).filter((b) => b.id !== placeholder.id),
-        }));
+        updateBlocks((prev) => prev.filter((b) => b.id !== placeholder.id));
       }
     },
-    [notify, onChangePage, page.blocks, updateBlocks]
+    [notify, updateBlocks]
   );
 
   const handleSlashSelect = useCallback(
@@ -287,44 +463,40 @@ export default function PageEditor({
       const targetId = slashState.blockId;
       setSlashState(null);
 
-      // Remove trailing "/query" from the block content
-      const currentBlock = (page.blocks || []).find((b) => b.id === targetId);
+      const currentBlock = (draftRef.current?.blocks || []).find((b) => b.id === targetId);
       const cleanedHtml = (currentBlock?.content || '')
-        .replace(/(?:^|\s|&nbsp;)\/[^\s/<]*(?:<br\s*\/?>)?$/i, '')
+        .replace(/(?:^|\s| )\/[^\s/<]*(?:<br\s*\/?>)?$/i, '')
         .trim();
 
       if (typeId === 'subpage') {
         updateBlock(targetId, { content: cleanedHtml });
+        flushSave();
         onCreateSubPage?.();
         return;
       }
 
-      if (typeId === 'table' || typeId === 'kanban') {
+      if (typeId === 'table' || typeId === 'kanban' || typeId === 'image') {
         const newBlock = createBlock(typeId);
-        updateBlocks((prev) =>
-          prev.map((b) => (b.id === targetId ? { ...newBlock, id: targetId } : b))
-        );
-        return;
-      }
-
-      if (typeId === 'image') {
-        const newBlock = createBlock('image');
-        updateBlocks((prev) =>
-          prev.map((b) => (b.id === targetId ? { ...newBlock, id: targetId } : b))
+        updateBlocks(
+          (prev) => prev.map((b) => (b.id === targetId ? { ...newBlock, id: targetId } : b)),
+          { immediate: true }
         );
         return;
       }
 
       if (typeId === 'divider') {
         const nextText = createBlock('text');
-        updateBlocks((prev) => {
-          const idx = prev.findIndex((b) => b.id === targetId);
-          if (idx === -1) return prev;
-          const copy = [...prev];
-          copy[idx] = { ...copy[idx], type: 'divider', content: '' };
-          copy.splice(idx + 1, 0, nextText);
-          return copy;
-        });
+        updateBlocks(
+          (prev) => {
+            const idx = prev.findIndex((b) => b.id === targetId);
+            if (idx === -1) return prev;
+            const copy = [...prev];
+            copy[idx] = { ...copy[idx], type: 'divider', content: '' };
+            copy.splice(idx + 1, 0, nextText);
+            return copy;
+          },
+          { immediate: true }
+        );
         setFocusedBlockId(nextText.id);
         return;
       }
@@ -332,13 +504,13 @@ export default function PageEditor({
       updateBlock(targetId, { type: typeId, content: cleanedHtml });
       setFocusedBlockId(targetId);
     },
-    [page.blocks, slashState, updateBlock, updateBlocks]
+    [flushSave, onCreateSubPage, slashState, updateBlock, updateBlocks]
   );
 
   const handleCoverUpload = async (file) => {
     try {
       const image = await uploadImageToMongo(file);
-      onChangePage({ cover: image.url });
+      applyDraftChange({ cover: image.url }, { immediate: true });
       notify('Cover image saved in MongoDB');
     } catch (err) {
       notify(err.message || 'Cover upload failed.', 'error');
@@ -363,10 +535,10 @@ export default function PageEditor({
     document.execCommand(cmd, false, null);
   };
 
-  const coverStyle = page.cover
-    ? page.cover.startsWith('/api/') || page.cover.startsWith('http')
-      ? { backgroundImage: `url("${page.cover}")` }
-      : { background: page.cover }
+  const coverStyle = draftPage?.cover
+    ? draftPage.cover.startsWith('/api/') || draftPage.cover.startsWith('http')
+      ? { backgroundImage: `url("${draftPage.cover}")` }
+      : { background: draftPage.cover }
     : null;
 
   let numberedCounter = 0;
@@ -405,22 +577,22 @@ export default function PageEditor({
         files.forEach((f) => uploadAndInsertImage(f));
       }}
     >
-      {page.isArchived && (
+      {draftPage?.isArchived && (
         <div className="archived-banner">
           <span>This page is in Trash.</span>
-          <button className="btn btn-sm" onClick={() => onRestorePage(page.id)}>
+          <button className="btn btn-sm" onClick={() => onRestorePage(draftPage.id)}>
             <RotateCcw size={13} /> Restore page
           </button>
           <button
             className="btn btn-sm btn-danger"
-            onClick={() => onPermanentDeletePage(page.id)}
+            onClick={() => onPermanentDeletePage(draftPage.id)}
           >
             <Trash2 size={13} /> Delete permanently
           </button>
         </div>
       )}
 
-      {page.cover && (
+      {draftPage?.cover && (
         <div className="page-cover" style={coverStyle}>
           <div className="page-cover-actions">
             <button
@@ -434,7 +606,10 @@ export default function PageEditor({
             >
               Change cover
             </button>
-            <button className="cover-chip" onClick={() => onChangePage({ cover: null })}>
+            <button
+              className="cover-chip"
+              onClick={() => applyDraftChange({ cover: null }, { immediate: true })}
+            >
               Remove
             </button>
           </div>
@@ -442,14 +617,14 @@ export default function PageEditor({
       )}
 
       <div
-        className={`page-container ${page.cover ? 'has-cover' : ''} ${
-          page.fullWidth ? 'full-width' : ''
-        } font-${page.font || 'sans'} ${page.smallText ? 'small-text' : ''}`}
+        className={`page-container ${draftPage?.cover ? 'has-cover' : ''} ${
+          draftPage?.fullWidth ? 'full-width' : ''
+        } font-${draftPage?.font || 'sans'} ${draftPage?.smallText ? 'small-text' : ''}`}
       >
         <div className="page-header">
-          {page.icon && (
+          {draftPage?.icon && (
             <button
-              className={`page-icon-btn ${page.cover ? 'with-cover' : ''}`}
+              className={`page-icon-btn ${draftPage.cover ? 'with-cover' : ''}`}
               title="Change icon"
               onClick={(e) =>
                 setPickerState({
@@ -458,12 +633,12 @@ export default function PageEditor({
                 })
               }
             >
-              {page.icon}
+              {draftPage.icon}
             </button>
           )}
 
           <div className="page-meta-controls">
-            {!page.icon && (
+            {!draftPage?.icon && (
               <button
                 className="meta-pill"
                 onClick={(e) =>
@@ -476,7 +651,7 @@ export default function PageEditor({
                 <Smile size={13} /> Add icon
               </button>
             )}
-            {!page.cover && (
+            {!draftPage?.cover && (
               <button
                 className="meta-pill"
                 onClick={(e) =>
@@ -491,20 +666,31 @@ export default function PageEditor({
             )}
             <button
               className="meta-pill"
-              onClick={() => onCreateSubPage?.()}
+              onClick={() => {
+                flushSave();
+                onCreateSubPage?.();
+              }}
               title="Create a linked sub-page inside this page"
             >
               <FilePlus2 size={13} /> Add sub-page
             </button>
+            <span className="save-status-pill" aria-live="polite">
+              {saveStatus === 'saving'
+                ? 'Saving…'
+                : saveStatus === 'dirty'
+                ? 'Unsaved edits'
+                : 'Saved to DB'}
+            </span>
           </div>
 
           <textarea
             ref={titleRef}
             rows={1}
             className="page-title-input"
-            value={page.title || ''}
+            value={draftPage?.title || ''}
             placeholder="Untitled"
-            onChange={(e) => onChangePage({ title: e.target.value })}
+            onChange={(e) => applyDraftChange({ title: e.target.value })}
+            onBlur={() => flushSave()}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
@@ -606,8 +792,8 @@ export default function PageEditor({
         <EmojiCoverPicker
           mode={pickerState.mode}
           anchorRect={pickerState.anchorRect}
-          onSelectEmoji={(emoji) => onChangePage({ icon: emoji })}
-          onSelectCover={(cover) => onChangePage({ cover })}
+          onSelectEmoji={(emoji) => applyDraftChange({ icon: emoji }, { immediate: true })}
+          onSelectCover={(cover) => applyDraftChange({ cover }, { immediate: true })}
           onUploadCover={handleCoverUpload}
           onClose={() => setPickerState(null)}
         />
